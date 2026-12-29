@@ -643,17 +643,16 @@ func (c *liveStateCache) getCluster(cluster *appv1.Cluster) (clustercache.Cluste
 	// registered again with the same server URL in between, building the cache from that object would resurrect
 	// the deleted cluster or keep the previous credentials, and nothing would replace them, since the cache is
 	// keyed by server URL. Cluster events are recorded under the same lock, so the recorded clusters are
-	// authoritative. A cluster without events yet (e.g. before the cluster watch delivers it, or in caches
-	// that never watch clusters) is used as passed.
+	// authoritative. A cluster without events for its server (e.g. before the cluster watch delivers it, or in
+	// caches that never watch clusters) is used as passed.
 	if latest, ok := c.liveClusters[cluster.Server][cluster.ID]; ok {
 		cluster = latest
-	} else if c.deletedClusterIDs[cluster.ID] {
-		// The caller's cluster was deleted: use another cluster registered with the same server URL, if any.
-		latest := liveClusterOfServer(c.liveClusters[cluster.Server])
-		if latest == nil {
-			return nil, fmt.Errorf("cluster %s has been deleted", cluster.Server)
-		}
+	} else if latest := liveClusterOfServer(c.liveClusters[cluster.Server]); latest != nil {
+		// The caller's cluster was deleted, or was not seen by the cluster watch (e.g. deleted before the watch
+		// listed clusters): use a cluster that exists with the same server URL.
 		cluster = latest
+	} else if c.deletedClusterIDs[cluster.ID] {
+		return nil, fmt.Errorf("cluster %s has been deleted", cluster.Server)
 	}
 	cacheSettings := c.cacheSettings
 
@@ -1186,6 +1185,7 @@ func (c *liveStateCache) handleAddEvent(cluster *appv1.Cluster) {
 	c.lock.Unlock()
 	if ok && otherLiveSource {
 		// The entry follows the cluster it was built from, which still exists (several clusters share the server URL).
+		c.refreshEntryOfOtherCluster(clusterCache, cluster)
 		return
 	}
 	if ok {
@@ -1230,6 +1230,7 @@ func (c *liveStateCache) handleModEvent(oldCluster *appv1.Cluster, newCluster *a
 	c.lock.Unlock()
 	if ok && otherLiveSource {
 		// The entry follows the cluster it was built from, which still exists (several clusters share the server URL).
+		c.refreshEntryOfOtherCluster(cluster, newCluster)
 		return
 	}
 	if ok {
@@ -1242,6 +1243,37 @@ func (c *liveStateCache) handleModEvent(oldCluster *appv1.Cluster, newCluster *a
 	} else if c.canHandleCluster(newCluster) {
 		c.warmUpClusterCacheIfHasApps(newCluster)
 	}
+}
+
+// refreshEntryOfOtherCluster handles an event of a cluster that shares its server URL with the live cluster an entry
+// follows: the entry keeps its configuration, but is dropped if this shard no longer handles the server, and is
+// invalidated if the event requests a refresh.
+func (c *liveStateCache) refreshEntryOfOtherCluster(cluster clustercache.ClusterCache, eventCluster *appv1.Cluster) {
+	if !c.canHandleCluster(eventCluster) {
+		cluster.Invalidate()
+		c.lock.Lock()
+		if c.clusters[eventCluster.Server] == cluster {
+			delete(c.clusters, eventCluster.Server)
+			delete(c.hosts, eventCluster.Server)
+			delete(c.clusterSources, eventCluster.Server)
+		}
+		c.lock.Unlock()
+		return
+	}
+	if isRefreshRequested(cluster, eventCluster) {
+		cluster.Invalidate()
+		go func() {
+			// warm up cluster cache
+			_ = cluster.EnsureSynced()
+		}()
+	}
+}
+
+// isRefreshRequested reports whether the cluster requests a refresh of the cache after its last sync.
+func isRefreshRequested(cluster clustercache.ClusterCache, newCluster *appv1.Cluster) bool {
+	return newCluster.RefreshRequestedAt != nil &&
+		cluster.GetClusterInfo().LastCacheSyncTime != nil &&
+		cluster.GetClusterInfo().LastCacheSyncTime.Before(newCluster.RefreshRequestedAt.Time)
 }
 
 // updateClusterCache applies the changes from oldCluster to newCluster to the existing cache entry of the cluster.
@@ -1258,7 +1290,11 @@ func (c *liveStateCache) updateClusterCache(cluster clustercache.ClusterCache, o
 
 	var updateSettings []clustercache.UpdateSettingsFunc
 	if !reflect.DeepEqual(oldCluster.Config, newCluster.Config) {
-		newClusterRESTConfig, err := clusterCacheRESTConfig(newCluster)
+		// Use the current default CA bundle, as getCluster does: the event's cluster may carry an older one.
+		c.lock.RLock()
+		caBundle := c.cacheSettings.clusterCABundle
+		c.lock.RUnlock()
+		newClusterRESTConfig, err := clusterCacheRESTConfig(clusterWithCABundle(newCluster, caBundle))
 		if err != nil {
 			c.dropClusterCache(newCluster.Server, cluster, err)
 			return
@@ -1271,12 +1307,7 @@ func (c *liveStateCache) updateClusterCache(cluster clustercache.ClusterCache, o
 	if !reflect.DeepEqual(oldCluster.ClusterResources, newCluster.ClusterResources) {
 		updateSettings = append(updateSettings, clustercache.SetClusterResources(newCluster.ClusterResources))
 	}
-	forceInvalidate := false
-	if newCluster.RefreshRequestedAt != nil &&
-		cluster.GetClusterInfo().LastCacheSyncTime != nil &&
-		cluster.GetClusterInfo().LastCacheSyncTime.Before(newCluster.RefreshRequestedAt.Time) {
-		forceInvalidate = true
-	}
+	forceInvalidate := isRefreshRequested(cluster, newCluster)
 
 	c.lock.Lock()
 	if c.clusters[newCluster.Server] == cluster {

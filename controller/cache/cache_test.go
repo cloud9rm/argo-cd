@@ -561,17 +561,107 @@ func TestGetCluster_DeletesOfOtherClustersWithSameURLKeepCluster(t *testing.T) {
 	assertClusterCacheBuiltFrom(t, c, first)
 }
 
-// A refresh can resolve a newly registered cluster before its add event reaches the cache: it is used as passed.
+// A refresh can resolve a newly registered cluster before its add event reaches the cache: without events for its
+// server, it is used as passed.
 func TestGetCluster_UsesCallerClusterNotSeenYet(t *testing.T) {
 	t.Parallel()
-	oldCluster, newCluster := testClusters("https://mycluster")
+	otherCluster, _ := testClusters("https://other")
+	_, newCluster := testClusters("https://mycluster")
 	c := newClusterEventTestCache(t, 1)
-	c.handleAddEvent(oldCluster)
+	c.handleAddEvent(otherCluster)
 
 	_, err := c.getCluster(newCluster)
 
 	require.NoError(t, err)
 	assertClusterCacheBuiltFrom(t, c, newCluster)
+}
+
+// A cluster deleted after sharding was seeded but before the cluster watch listed clusters gets no event. A refresh
+// still holding it after another cluster was added with the same server URL must use the latter.
+func TestGetCluster_UsesLiveClusterWithSameURLForClusterNotSeen(t *testing.T) {
+	t.Parallel()
+	oldCluster, newCluster := testClusters("https://mycluster")
+	c := newClusterEventTestCache(t, 1)
+	c.clusterSharding.Init(&appv1.ClusterList{Items: []appv1.Cluster{*oldCluster}}, &appv1.ApplicationList{})
+	c.handleAddEvent(newCluster)
+
+	_, err := c.getCluster(oldCluster)
+
+	require.NoError(t, err)
+	assertClusterCacheBuiltFrom(t, c, newCluster)
+}
+
+// A refresh requested on another cluster sharing the server URL must invalidate the entry without replacing it.
+func TestHandleModEvent_HonorsRefreshRequestOfOtherLiveCluster(t *testing.T) {
+	t.Parallel()
+	first, second := testClusters("https://mycluster")
+	lastSync := time.Now().Add(-time.Minute)
+	clusterCache := &mocks.ClusterCache{}
+	clusterCache.EXPECT().GetClusterInfo().Return(cache.ClusterInfo{LastCacheSyncTime: &lastSync})
+	clusterCache.EXPECT().Invalidate().Return().Once()
+	clusterCache.EXPECT().EnsureSynced().Return(nil).Maybe()
+	c := newClusterEventTestCache(t, 1)
+	c.handleAddEvent(first)
+	c.handleAddEvent(second)
+	c.clusters[first.Server] = clusterCache
+	c.clusterSources = map[string]*appv1.Cluster{first.Server: first.DeepCopy()}
+	refreshed := second.DeepCopy()
+	refreshed.RefreshRequestedAt = &metav1.Time{Time: time.Now()}
+
+	c.handleModEvent(second, refreshed)
+
+	clusterCache.AssertExpectations(t)
+	assert.Same(t, clusterCache, c.clusters[first.Server])
+	assert.Equal(t, first.ID, c.clusterSources[first.Server].ID)
+}
+
+// When another cluster sharing the server URL moves the server to another shard, the entry must be dropped.
+func TestHandleModEvent_DropsEntryWhenOtherLiveClusterMovesToAnotherShard(t *testing.T) {
+	t.Parallel()
+	shard0, shard1 := int64(0), int64(1)
+	first, second := testClusters("https://mycluster")
+	first.Shard, second.Shard = &shard0, &shard0
+	clusterCache := &mocks.ClusterCache{}
+	clusterCache.EXPECT().Invalidate().Return().Once()
+	c := newClusterEventTestCache(t, 2)
+	c.handleAddEvent(first)
+	c.handleAddEvent(second)
+	c.clusters[first.Server] = clusterCache
+	c.clusterSources = map[string]*appv1.Cluster{first.Server: first.DeepCopy()}
+	moved := second.DeepCopy()
+	moved.Shard = &shard1
+
+	c.handleModEvent(second, moved)
+
+	clusterCache.AssertExpectations(t)
+	assert.NotContains(t, c.clusters, first.Server)
+}
+
+// Replacing the configuration of an entry must use the current default CA bundle, not the one captured in the event.
+func TestHandleAddEvent_UsesCurrentDefaultCABundle(t *testing.T) {
+	t.Parallel()
+	caBundle := []byte(strings.TrimSpace(testutil.MustLoadFileToString("../../test/fixture/certs/argocd-test-ca.crt")))
+	serverCert, err := tls.LoadX509KeyPair("../../test/fixture/certs/argocd-test-server.crt", "../../test/fixture/certs/argocd-test-server.key")
+	require.NoError(t, err)
+	var reached atomic.Bool
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reached.Store(true)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	oldCluster := &appv1.Cluster{ID: "old-uid", Server: server.URL, Config: appv1.ClusterConfig{BearerToken: "old"}}
+	newCluster := &appv1.Cluster{ID: "new-uid", Server: server.URL, Config: appv1.ClusterConfig{BearerToken: "new"}} // no DefaultCABundle captured
+	c := newClusterEventTestCache(t, 1)
+	c.cacheSettings = cacheSettings{clusterCABundle: caBundle}
+	c.clusterSharding.Init(&appv1.ClusterList{Items: []appv1.Cluster{*oldCluster}}, &appv1.ApplicationList{})
+	_, err = c.getCluster(oldCluster)
+	require.NoError(t, err)
+
+	c.handleAddEvent(newCluster)
+
+	assert.Eventually(t, reached.Load, 10*time.Second, 10*time.Millisecond, "the replaced configuration must trust the current default CA bundle")
 }
 
 // The periodic resync of another cluster with the same server URL must not change which cluster an entry follows.
