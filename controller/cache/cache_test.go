@@ -577,8 +577,8 @@ func TestGetCluster_UsesCallerClusterNotSeenYet(t *testing.T) {
 }
 
 // A cluster deleted after sharding was seeded but before the cluster watch listed clusters gets no event. A refresh
-// still holding it after another cluster was added with the same server URL must use the latter.
-func TestGetCluster_UsesLiveClusterWithSameURLForClusterNotSeen(t *testing.T) {
+// still holding it after another cluster was added with the same server URL must not build the cache from it.
+func TestGetCluster_DoesNotBuildCacheFromClusterNotSeenWhenAnotherExists(t *testing.T) {
 	t.Parallel()
 	oldCluster, newCluster := testClusters("https://mycluster")
 	c := newClusterEventTestCache(t, 1)
@@ -587,8 +587,47 @@ func TestGetCluster_UsesLiveClusterWithSameURLForClusterNotSeen(t *testing.T) {
 
 	_, err := c.getCluster(oldCluster)
 
+	require.Error(t, err)
+	assert.Empty(t, c.clusters)
+
+	_, err = c.getCluster(newCluster)
+
 	require.NoError(t, err)
 	assertClusterCacheBuiltFrom(t, c, newCluster)
+}
+
+// A new cluster resolved before the cluster watch delivers it while a previous cluster with the same server URL still
+// exists for the watch (its deletion not seen yet, or a second secret for the server): the cache must be built from
+// neither until the watch delivers the new cluster.
+func TestGetCluster_WaitsForNewClusterWhenAnotherWithSameURLExists(t *testing.T) {
+	t.Parallel()
+	oldCluster, newCluster := testClusters("https://mycluster")
+	c := newClusterEventTestCache(t, 1)
+	c.handleAddEvent(oldCluster)
+
+	_, err := c.getCluster(newCluster)
+
+	require.Error(t, err)
+	assert.Empty(t, c.clusters)
+
+	c.handleAddEvent(newCluster)
+	_, err = c.getCluster(newCluster)
+
+	require.NoError(t, err)
+	assertClusterCacheBuiltFrom(t, c, newCluster)
+}
+
+// The IDs of deleted clusters are forgotten after deletedClusterRetention.
+func TestMarkClusterDeleted_ForgetsOldDeletions(t *testing.T) {
+	t.Parallel()
+	c := newClusterEventTestCache(t, 1)
+	c.deletedClusterIDs = map[string]time.Time{"old-uid": time.Now().Add(-deletedClusterRetention - time.Minute), "recent-uid": time.Now()}
+
+	c.markClusterDeleted("new-uid")
+
+	assert.NotContains(t, c.deletedClusterIDs, "old-uid")
+	assert.Contains(t, c.deletedClusterIDs, "recent-uid")
+	assert.Contains(t, c.deletedClusterIDs, "new-uid")
 }
 
 // A refresh requested on another cluster sharing the server URL must invalidate the entry without replacing it.
@@ -605,6 +644,8 @@ func TestHandleModEvent_HonorsRefreshRequestOfOtherLiveCluster(t *testing.T) {
 	c.handleAddEvent(second)
 	c.clusters[first.Server] = clusterCache
 	c.clusterSources = map[string]*appv1.Cluster{first.Server: first.DeepCopy()}
+	hosts := &clusterHostsEntry{}
+	c.hosts[first.Server] = hosts
 	refreshed := second.DeepCopy()
 	refreshed.RefreshRequestedAt = &metav1.Time{Time: time.Now()}
 
@@ -612,6 +653,7 @@ func TestHandleModEvent_HonorsRefreshRequestOfOtherLiveCluster(t *testing.T) {
 
 	clusterCache.AssertExpectations(t)
 	assert.Same(t, clusterCache, c.clusters[first.Server])
+	assert.NotSame(t, hosts, c.hosts[first.Server], "the hosts index must be reset with the invalidated cache")
 	assert.Equal(t, first.ID, c.clusterSources[first.Server].ID)
 }
 

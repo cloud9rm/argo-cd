@@ -331,7 +331,7 @@ type liveStateCache struct {
 	// this cache and not deleted since. deletedClusterIDs holds the IDs of the clusters deleted by those events.
 	// Both are empty for caches that never watch clusters.
 	liveClusters      map[string]map[string]*appv1.Cluster
-	deletedClusterIDs map[string]bool
+	deletedClusterIDs map[string]time.Time
 	// hosts holds each cluster's index for GetClusterHosts, alongside clusters.
 	hosts map[string]*clusterHostsEntry
 }
@@ -645,13 +645,19 @@ func (c *liveStateCache) getCluster(cluster *appv1.Cluster) (clustercache.Cluste
 	// keyed by server URL. Cluster events are recorded under the same lock, so the recorded clusters are
 	// authoritative. A cluster without events for its server (e.g. before the cluster watch delivers it, or in
 	// caches that never watch clusters) is used as passed.
+	_, deleted := c.deletedClusterIDs[cluster.ID]
 	if latest, ok := c.liveClusters[cluster.Server][cluster.ID]; ok {
 		cluster = latest
 	} else if latest := liveClusterOfServer(c.liveClusters[cluster.Server]); latest != nil {
-		// The caller's cluster was deleted, or was not seen by the cluster watch (e.g. deleted before the watch
-		// listed clusters): use a cluster that exists with the same server URL.
+		if !deleted {
+			// The caller's cluster is either new and not delivered by the cluster watch yet, or was deleted
+			// without the watch seeing it. Building the cache from it or from the other cluster could use
+			// credentials of the wrong cluster, so wait for the watch.
+			return nil, fmt.Errorf("cluster %s with ID %s is not known to the controller yet", cluster.Server, cluster.ID)
+		}
+		// The caller's cluster was deleted: use the cluster that exists with the same server URL.
 		cluster = latest
-	} else if c.deletedClusterIDs[cluster.ID] {
+	} else if deleted {
 		return nil, fmt.Errorf("cluster %s has been deleted", cluster.Server)
 	}
 	cacheSettings := c.cacheSettings
@@ -925,12 +931,23 @@ func (c *liveStateCache) recordClusterDeletion(server string, id string) {
 	}
 }
 
-// markClusterDeleted records the ID of a deleted cluster. Callers must hold the lock.
+// deletedClusterRetention is how long the ID of a deleted cluster is remembered. It only needs to outlive the
+// refreshes that resolved the cluster before its deletion.
+const deletedClusterRetention = time.Hour
+
+// markClusterDeleted records the ID of a deleted cluster, and forgets those deleted longer ago than
+// deletedClusterRetention. Callers must hold the lock.
 func (c *liveStateCache) markClusterDeleted(id string) {
+	now := time.Now()
 	if c.deletedClusterIDs == nil {
-		c.deletedClusterIDs = map[string]bool{}
+		c.deletedClusterIDs = map[string]time.Time{}
 	}
-	c.deletedClusterIDs[id] = true
+	for deletedID, deletedAt := range c.deletedClusterIDs {
+		if now.Sub(deletedAt) > deletedClusterRetention {
+			delete(c.deletedClusterIDs, deletedID)
+		}
+	}
+	c.deletedClusterIDs[id] = now
 }
 
 // isLiveCluster reports whether a cluster added or modified by an event has not been deleted. Callers must hold the lock.
@@ -1262,6 +1279,11 @@ func (c *liveStateCache) refreshEntryOfOtherCluster(cluster clustercache.Cluster
 	}
 	if isRefreshRequested(cluster, eventCluster) {
 		cluster.Invalidate()
+		c.lock.Lock()
+		if _, ok := c.hosts[eventCluster.Server]; ok {
+			c.hosts[eventCluster.Server] = &clusterHostsEntry{}
+		}
+		c.lock.Unlock()
 		go func() {
 			// warm up cluster cache
 			_ = cluster.EnsureSynced()
