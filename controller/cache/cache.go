@@ -1296,8 +1296,10 @@ func (c *liveStateCache) handleModEvent(oldCluster *appv1.Cluster, newCluster *a
 	c.clusterSharding.Update(oldCluster, newCluster)
 	c.lock.Lock()
 	c.recordClusterUpsert(oldCluster, newCluster)
-	if c.takeUnknownClusterServer(newCluster.Server) {
-		defer c.refreshAppsOfServer(newCluster.Server)
+	for _, server := range []string{oldCluster.Server, newCluster.Server} {
+		if c.takeUnknownClusterServer(server) {
+			defer c.refreshAppsOfServer(server)
+		}
 	}
 	cluster, ok := c.clusters[newCluster.Server]
 	source := c.clusterSources[newCluster.Server]
@@ -1414,6 +1416,10 @@ func (c *liveStateCache) handleDeleteEvent(clusterServer string, clusterID strin
 	clusterServer = strings.TrimRight(clusterServer, "/")
 	c.lock.Lock()
 	c.recordClusterDeletion(clusterServer, clusterID)
+	if c.takeUnknownClusterServer(clusterServer) {
+		// A refused cluster may have been this one, which is now known to be deleted.
+		defer c.refreshAppsOfServer(clusterServer)
+	}
 	c.lock.Unlock()
 	c.lock.RLock()
 	c.clusterSharding.Delete(clusterServer)

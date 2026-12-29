@@ -645,6 +645,37 @@ func TestHandleAddEvent_RefreshesAppsOfClusterNotKnownBefore(t *testing.T) {
 	}
 }
 
+// A refused cluster can also be one deleted without the watch seeing it: its apps must be refreshed when its deletion
+// is delivered.
+func TestHandleDeleteEvent_RefreshesAppsOfClusterNotKnownBefore(t *testing.T) {
+	t.Parallel()
+	oldCluster, newCluster := testClusters(newTestAPIServer(t))
+	appInformer := toolscache.NewSharedIndexInformer(&toolscache.ListWatch{}, &appv1.Application{}, 0, toolscache.Indexers{})
+	require.NoError(t, appInformer.GetIndexer().Add(newAppManagingCRD("app", newCluster.Server)))
+	refreshed := make(chan map[string]bool, 1)
+	c := newClusterEventTestCache(t, 1)
+	c.db.(*dbmocks.ArgoDB).EXPECT().GetCluster(mock.Anything, newCluster.Server).Return(newCluster, nil).Maybe()
+	c.onObjectUpdated = func(apps map[string]bool, _ corev1.ObjectReference) {
+		refreshed <- apps
+	}
+	c.handleAddEvent(newCluster)
+	c.appInformer = appInformer
+	_, err := c.getCluster(oldCluster) // deleted without the watch seeing it yet
+	require.Error(t, err)
+
+	c.handleDeleteEvent(oldCluster.Server, oldCluster.ID)
+
+	select {
+	case apps := <-refreshed:
+		assert.Equal(t, map[string]bool{"argocd/app": true}, apps)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the apps of the cluster were not refreshed")
+	}
+	_, err = c.getCluster(oldCluster)
+	require.NoError(t, err)
+	assertClusterCacheBuiltFrom(t, c, newCluster)
+}
+
 // A cluster whose server URL change was not delivered (e.g. the modified secret could not be converted) is recorded
 // under its previous server: its deletion must remove that record as well.
 func TestHandleDeleteEvent_RemovesClusterRecordedUnderPreviousServer(t *testing.T) {
