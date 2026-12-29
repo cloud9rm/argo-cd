@@ -617,6 +617,49 @@ func TestGetCluster_WaitsForNewClusterWhenAnotherWithSameURLExists(t *testing.T)
 	assertClusterCacheBuiltFrom(t, c, newCluster)
 }
 
+// When getCluster refused a cluster not delivered by the watch yet, its apps must be refreshed once it is delivered,
+// instead of waiting for the next reconciliation.
+func TestHandleAddEvent_RefreshesAppsOfClusterNotKnownBefore(t *testing.T) {
+	t.Parallel()
+	oldCluster, newCluster := testClusters(newTestAPIServer(t))
+	appInformer := toolscache.NewSharedIndexInformer(&toolscache.ListWatch{}, &appv1.Application{}, 0, toolscache.Indexers{})
+	require.NoError(t, appInformer.GetIndexer().Add(newAppManagingCRD("app", newCluster.Server)))
+	refreshed := make(chan map[string]bool, 1)
+	c := newClusterEventTestCache(t, 1)
+	c.db.(*dbmocks.ArgoDB).EXPECT().GetCluster(mock.Anything, newCluster.Server).Return(newCluster, nil).Maybe()
+	c.onObjectUpdated = func(apps map[string]bool, _ corev1.ObjectReference) {
+		refreshed <- apps
+	}
+	c.handleAddEvent(oldCluster)
+	c.appInformer = appInformer
+	_, err := c.getCluster(newCluster)
+	require.Error(t, err)
+
+	c.handleAddEvent(newCluster)
+
+	select {
+	case apps := <-refreshed:
+		assert.Equal(t, map[string]bool{"argocd/app": true}, apps)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the apps of the cluster were not refreshed")
+	}
+}
+
+// A cluster whose server URL change was not delivered (e.g. the modified secret could not be converted) is recorded
+// under its previous server: its deletion must remove that record as well.
+func TestHandleDeleteEvent_RemovesClusterRecordedUnderPreviousServer(t *testing.T) {
+	t.Parallel()
+	oldCluster, newCluster := testClusters("https://mycluster")
+	c := newClusterEventTestCache(t, 1)
+	c.handleAddEvent(oldCluster)
+	c.handleDeleteEvent("https://moved", oldCluster.ID)
+
+	_, err := c.getCluster(newCluster)
+
+	require.NoError(t, err)
+	assertClusterCacheBuiltFrom(t, c, newCluster)
+}
+
 // The IDs of deleted clusters are forgotten after deletedClusterRetention.
 func TestMarkClusterDeleted_ForgetsOldDeletions(t *testing.T) {
 	t.Parallel()

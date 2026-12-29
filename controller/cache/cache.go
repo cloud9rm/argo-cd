@@ -332,6 +332,9 @@ type liveStateCache struct {
 	// Both are empty for caches that never watch clusters.
 	liveClusters      map[string]map[string]*appv1.Cluster
 	deletedClusterIDs map[string]time.Time
+	// unknownClusterServers holds the servers for which getCluster refused a cluster not delivered by the cluster
+	// watch yet, so that their apps are refreshed when it is.
+	unknownClusterServers map[string]bool
 	// hosts holds each cluster's index for GetClusterHosts, alongside clusters.
 	hosts map[string]*clusterHostsEntry
 }
@@ -652,8 +655,13 @@ func (c *liveStateCache) getCluster(cluster *appv1.Cluster) (clustercache.Cluste
 		if !deleted {
 			// The caller's cluster is either new and not delivered by the cluster watch yet, or was deleted
 			// without the watch seeing it. Building the cache from it or from the other cluster could use
-			// credentials of the wrong cluster, so wait for the watch.
-			return nil, fmt.Errorf("cluster %s with ID %s is not known to the controller yet", cluster.Server, cluster.ID)
+			// credentials of the wrong cluster, so wait for the watch; its apps are refreshed when it delivers
+			// a cluster for the server.
+			if c.unknownClusterServers == nil {
+				c.unknownClusterServers = map[string]bool{}
+			}
+			c.unknownClusterServers[cluster.Server] = true
+			return nil, fmt.Errorf("cluster %s is not known to the controller yet", cluster.Server)
 		}
 		// The caller's cluster was deleted: use the cluster that exists with the same server URL.
 		cluster = latest
@@ -920,15 +928,59 @@ func (c *liveStateCache) recordClusterUpsert(oldCluster *appv1.Cluster, cluster 
 
 // recordClusterDeletion records the deletion of a cluster. Callers must hold the lock.
 func (c *liveStateCache) recordClusterDeletion(server string, id string) {
-	if live, ok := c.liveClusters[server]; ok {
-		delete(live, id)
-		if len(live) == 0 {
-			delete(c.liveClusters, server)
-		}
-	}
+	servers := []string{server}
 	if id != "" {
+		// The cluster can be recorded under another server if a modification of its server URL was not
+		// delivered (e.g. the modified secret could not be converted).
+		servers = servers[:0]
+		for s, live := range c.liveClusters {
+			if _, ok := live[id]; ok {
+				servers = append(servers, s)
+			}
+		}
 		c.markClusterDeleted(id)
 	}
+	for _, s := range servers {
+		if live, ok := c.liveClusters[s]; ok {
+			delete(live, id)
+			if len(live) == 0 {
+				delete(c.liveClusters, s)
+			}
+		}
+	}
+}
+
+// takeUnknownClusterServer reports whether getCluster refused a cluster of the server not known yet, and clears it.
+// Callers must hold the lock.
+func (c *liveStateCache) takeUnknownClusterServer(server string) bool {
+	if !c.unknownClusterServers[server] {
+		return false
+	}
+	delete(c.unknownClusterServers, server)
+	return true
+}
+
+// refreshAppsOfServer requests a refresh of the apps whose destination is the server.
+func (c *liveStateCache) refreshAppsOfServer(server string) {
+	if c.appInformer == nil || c.onObjectUpdated == nil {
+		return
+	}
+	go func() {
+		apps := map[string]bool{}
+		for _, obj := range c.appInformer.GetStore().List() {
+			app, ok := obj.(*appv1.Application)
+			if !ok {
+				continue
+			}
+			destCluster, err := argo.GetDestinationCluster(context.Background(), app.Spec.Destination, c.db)
+			if err == nil && destCluster.Server == server {
+				apps[app.Namespace+"/"+app.Name] = true
+			}
+		}
+		if len(apps) > 0 {
+			c.onObjectUpdated(apps, corev1.ObjectReference{})
+		}
+	}()
 }
 
 // deletedClusterRetention is how long the ID of a deleted cluster is remembered. It only needs to outlive the
@@ -1196,6 +1248,9 @@ func (c *liveStateCache) handleAddEvent(cluster *appv1.Cluster) {
 	c.clusterSharding.Add(cluster)
 	c.lock.Lock()
 	c.recordClusterUpsert(nil, cluster)
+	if c.takeUnknownClusterServer(cluster.Server) {
+		defer c.refreshAppsOfServer(cluster.Server)
+	}
 	clusterCache, ok := c.clusters[cluster.Server]
 	source := c.clusterSources[cluster.Server]
 	otherLiveSource := source != nil && source.ID != cluster.ID && c.isLiveCluster(source)
@@ -1241,6 +1296,9 @@ func (c *liveStateCache) handleModEvent(oldCluster *appv1.Cluster, newCluster *a
 	c.clusterSharding.Update(oldCluster, newCluster)
 	c.lock.Lock()
 	c.recordClusterUpsert(oldCluster, newCluster)
+	if c.takeUnknownClusterServer(newCluster.Server) {
+		defer c.refreshAppsOfServer(newCluster.Server)
+	}
 	cluster, ok := c.clusters[newCluster.Server]
 	source := c.clusterSources[newCluster.Server]
 	otherLiveSource := source != nil && source.ID != newCluster.ID && c.isLiveCluster(source)
