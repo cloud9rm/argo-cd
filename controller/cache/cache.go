@@ -637,14 +637,15 @@ func (c *liveStateCache) getCluster(cluster *appv1.Cluster) (clustercache.Cluste
 	}
 
 	// The cluster passed by the caller may be stale: an app refresh resolves its destination cluster
-	// before generating manifests and only asks for the cluster cache afterwards. If the cluster secret
-	// is deleted in between, creating the cache from that object would resurrect the deleted cluster
-	// with its old credentials. Because the cache is keyed by server URL, a cluster registered later
-	// with the same URL (e.g. a re-used API server address) would then keep using the old CA and
-	// credentials until the controller restarts. Re-resolve the cluster before creating a cache entry.
-	latest, err := c.db.GetCluster(context.Background(), cluster.Server)
-	if err != nil {
-		return nil, fmt.Errorf("error getting cluster %s: %w", cluster.Server, err)
+	// before generating manifests and only asks for the cluster cache afterwards. If the cluster is
+	// deleted, modified or re-registered with the same server URL in between, creating the cache from
+	// that object would resurrect the deleted cluster or keep its old credentials, and since the cache
+	// is keyed by server URL and handleAddEvent keeps existing entries, nothing would replace them until
+	// the controller restarts. Build the cache from the cluster tracked by the sharding cache instead: it
+	// is updated by the same ordered add/update/delete events that maintain this cache.
+	latest, known := c.clusterSharding.GetCluster(cluster.Server)
+	if !known {
+		return nil, fmt.Errorf("cluster %s is not known to the controller, it may have been deleted", cluster.Server)
 	}
 	cluster = latest
 

@@ -22,6 +22,7 @@ type ClusterShardingCache interface {
 	UpdateApp(a *v1alpha1.Application)
 	IsManagedCluster(c *v1alpha1.Cluster) bool
 	IsManagedClusterByServer(server string) (managed bool, known bool)
+	GetCluster(server string) (*v1alpha1.Cluster, bool)
 	GetDistribution() map[string]int
 	GetAppDistribution() map[string]int
 	UpdateShard(shard int) bool
@@ -79,6 +80,15 @@ func (sharding *ClusterSharding) IsManagedClusterByServer(server string) (bool, 
 		return sharding.Shard == 0, false
 	}
 	return sharding.isManagedShard(server, c.Annotations), true
+}
+
+// GetCluster returns the cluster the cache holds for the given server URL. The cache is updated by the
+// cluster add/update/delete events in order, so the result reflects every event handled so far.
+func (sharding *ClusterSharding) GetCluster(server string) (*v1alpha1.Cluster, bool) {
+	sharding.lock.RLock()
+	defer sharding.lock.RUnlock()
+	c, ok := sharding.Clusters[server]
+	return c, ok
 }
 
 // isManagedShard reports whether the cluster identified by the given server URL and annotations
