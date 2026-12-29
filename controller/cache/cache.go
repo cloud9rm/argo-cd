@@ -327,10 +327,10 @@ type liveStateCache struct {
 
 	// clusterSources holds the cluster each entry of clusters was built from or last updated with.
 	clusterSources map[string]*appv1.Cluster
-	// latestClusters holds, per server, the cluster of the last cluster event handled by this cache, or nil if
-	// that event was a deletion. Servers without events (e.g. before the cluster watch delivers its initial
-	// list, or for caches that never watch clusters) have no entry.
-	latestClusters map[string]*appv1.Cluster
+	// liveClusters holds, per server, the clusters (by ID) of the cluster events handled by this cache that have
+	// not been deleted. An empty map means the cluster of the server was deleted. Servers without events (e.g.
+	// before the cluster watch delivers its initial list, or for caches that never watch clusters) have no entry.
+	liveClusters map[string]map[string]*appv1.Cluster
 	// hosts holds each cluster's index for GetClusterHosts, alongside clusters.
 	hosts map[string]*clusterHostsEntry
 }
@@ -641,13 +641,20 @@ func (c *liveStateCache) getCluster(cluster *appv1.Cluster) (clustercache.Cluste
 	// manifests and asks for the cluster cache only afterwards. If the cluster was deleted, modified or
 	// registered again with the same server URL in between, building the cache from that object would resurrect
 	// the deleted cluster or keep the previous credentials, and nothing would replace them, since the cache is
-	// keyed by server URL. Cluster events are handled under the same lock, so the cluster of the last event
-	// handled for this server is authoritative. Without events for the server, use the caller's cluster.
-	if latest, seen := c.latestClusters[cluster.Server]; seen {
-		if latest == nil {
+	// keyed by server URL. Cluster events are recorded under the same lock, so the recorded clusters are
+	// authoritative. Without events for the server, use the caller's cluster.
+	if live, seen := c.liveClusters[cluster.Server]; seen {
+		if latest, ok := live[cluster.ID]; ok {
+			cluster = latest
+		} else if len(live) == 0 {
 			return nil, fmt.Errorf("cluster %s has been deleted", cluster.Server)
+		} else if len(live) == 1 {
+			// The caller's cluster is gone and another one was registered with the same server URL.
+			for _, latest := range live {
+				cluster = latest
+			}
 		}
-		cluster = latest
+		// Otherwise several clusters share the server URL; keep the caller's.
 	}
 	cacheSettings := c.cacheSettings
 
@@ -880,15 +887,37 @@ func (c *liveStateCache) setClusterSource(cluster *appv1.Cluster) {
 	c.clusterSources[cluster.Server] = cluster.DeepCopy()
 }
 
-// recordClusterEvent records the cluster of the last event handled for a server, or nil for a deletion. Callers must hold the lock.
-func (c *liveStateCache) recordClusterEvent(server string, cluster *appv1.Cluster) {
-	if c.latestClusters == nil {
-		c.latestClusters = map[string]*appv1.Cluster{}
+// recordClusterUpsert records the cluster of an add or modification event. Callers must hold the lock.
+func (c *liveStateCache) recordClusterUpsert(oldCluster *appv1.Cluster, cluster *appv1.Cluster) {
+	if c.liveClusters == nil {
+		c.liveClusters = map[string]map[string]*appv1.Cluster{}
 	}
-	if cluster != nil {
-		cluster = cluster.DeepCopy()
+	if oldCluster != nil {
+		if old, ok := c.liveClusters[oldCluster.Server]; ok {
+			delete(old, oldCluster.ID)
+		}
 	}
-	c.latestClusters[server] = cluster
+	live, ok := c.liveClusters[cluster.Server]
+	if !ok {
+		live = map[string]*appv1.Cluster{}
+		c.liveClusters[cluster.Server] = live
+	}
+	live[cluster.ID] = cluster.DeepCopy()
+}
+
+// recordClusterDeletion records a delete event, which only identifies the server. Callers must hold the lock.
+func (c *liveStateCache) recordClusterDeletion(server string) {
+	live, ok := c.liveClusters[server]
+	switch {
+	case server == appv1.KubernetesInternalAPIServerAddr || (ok && len(live) > 1):
+		// The in-cluster cluster can be enabled again without an event, and with several clusters sharing the
+		// server URL the deleted one is unknown: forget the server so that the caller's cluster is used.
+		delete(c.liveClusters, server)
+	case c.liveClusters != nil:
+		c.liveClusters[server] = map[string]*appv1.Cluster{}
+	default:
+		c.liveClusters = map[string]map[string]*appv1.Cluster{server: {}}
+	}
 }
 
 func clusterWithCABundle(cluster *appv1.Cluster, caBundle []byte) *appv1.Cluster {
@@ -1118,10 +1147,18 @@ func (c *liveStateCache) canHandleCluster(cluster *appv1.Cluster) bool {
 func (c *liveStateCache) handleAddEvent(cluster *appv1.Cluster) {
 	c.clusterSharding.Add(cluster)
 	c.lock.Lock()
-	c.recordClusterEvent(cluster.Server, cluster)
+	c.recordClusterUpsert(nil, cluster)
 	clusterCache, ok := c.clusters[cluster.Server]
 	source := c.clusterSources[cluster.Server]
+	sourceLive := false
+	if source != nil {
+		_, sourceLive = c.liveClusters[cluster.Server][source.ID]
+	}
 	c.lock.Unlock()
+	if ok && sourceLive && source.ID != cluster.ID {
+		// Another cluster with the same server URL still exists (several secrets for one server): keep the entry.
+		return
+	}
 	if ok {
 		// An entry can already exist for a cluster that is added, e.g. when a cluster is registered again with
 		// the server URL of a deleted cluster (a re-used API server address) and the entry was created for the
@@ -1157,17 +1194,14 @@ func (c *liveStateCache) warmUpClusterCacheIfHasApps(cluster *appv1.Cluster) {
 func (c *liveStateCache) handleModEvent(oldCluster *appv1.Cluster, newCluster *appv1.Cluster) {
 	c.clusterSharding.Update(oldCluster, newCluster)
 	c.lock.Lock()
-	if oldCluster.Server != newCluster.Server {
-		c.recordClusterEvent(oldCluster.Server, nil)
-	}
-	c.recordClusterEvent(newCluster.Server, newCluster)
+	c.recordClusterUpsert(oldCluster, newCluster)
 	cluster, ok := c.clusters[newCluster.Server]
 	source := c.clusterSources[newCluster.Server]
 	c.lock.Unlock()
 	if ok {
-		// Compare with the cluster the entry was built from: it can differ from oldCluster if the entry was
-		// created from a cluster resolved before the previous event.
-		if source == nil {
+		// Compare with the cluster the entry was built from when it is the same cluster: the entry can have been
+		// created from a version resolved before the previous event.
+		if source == nil || source.ID != newCluster.ID {
 			source = oldCluster
 		}
 		c.updateClusterCache(cluster, source, newCluster)
@@ -1231,8 +1265,10 @@ func (c *liveStateCache) updateClusterCache(cluster clustercache.ClusterCache, o
 }
 
 func (c *liveStateCache) handleDeleteEvent(clusterServer string) {
+	// Cluster servers are stored without a trailing slash (see db.SecretToCluster).
+	clusterServer = strings.TrimRight(clusterServer, "/")
 	c.lock.Lock()
-	c.recordClusterEvent(clusterServer, nil)
+	c.recordClusterDeletion(clusterServer)
 	c.lock.Unlock()
 	c.lock.RLock()
 	c.clusterSharding.Delete(clusterServer)
