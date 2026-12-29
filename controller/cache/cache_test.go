@@ -24,6 +24,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -258,6 +260,53 @@ func TestHandleModEvent_NoChanges(_ *testing.T) {
 		Server: "https://mycluster",
 		Config: appv1.ClusterConfig{Username: "bar"},
 	})
+}
+
+func TestGetCluster_DoesNotRecreateCacheOfDeletedCluster(t *testing.T) {
+	t.Parallel()
+	// An app refresh can hold a cluster object resolved before the cluster secret was deleted.
+	// Creating a cache from it would resurrect the deleted cluster with its old credentials.
+	staleCluster := &appv1.Cluster{
+		Server: "https://mycluster",
+		Config: appv1.ClusterConfig{Username: "old"},
+	}
+	db := &dbmocks.ArgoDB{}
+	db.EXPECT().GetApplicationControllerReplicas().Return(1).Maybe()
+	db.EXPECT().GetCluster(mock.Anything, staleCluster.Server).Return(nil, status.Error(codes.NotFound, "cluster not found")).Once()
+	clustersCache := &liveStateCache{
+		db:              db,
+		clusters:        map[string]cache.ClusterCache{},
+		hosts:           map[string]*clusterHostsEntry{},
+		clusterSharding: sharding.NewClusterSharding(db, 0, 1, common.DefaultShardingAlgorithm),
+	}
+
+	_, err := clustersCache.getCluster(staleCluster)
+
+	require.Error(t, err)
+	assert.Empty(t, clustersCache.clusters, "a deleted cluster must not get a cache entry")
+	db.AssertExpectations(t)
+}
+
+func TestGetCluster_CreatesCacheFromLatestCluster(t *testing.T) {
+	t.Parallel()
+	staleCluster := &appv1.Cluster{Server: "https://mycluster", Namespaces: []string{"stale"}}
+	latestCluster := &appv1.Cluster{Server: "https://mycluster", Namespaces: []string{"latest"}}
+	db := &dbmocks.ArgoDB{}
+	db.EXPECT().GetApplicationControllerReplicas().Return(1).Maybe()
+	db.EXPECT().GetCluster(mock.Anything, staleCluster.Server).Return(latestCluster, nil).Once()
+	_, settingsMgr := fixtures(t.Context(), map[string]string{})
+	clustersCache := &liveStateCache{
+		db:              db,
+		clusters:        map[string]cache.ClusterCache{},
+		hosts:           map[string]*clusterHostsEntry{},
+		clusterSharding: sharding.NewClusterSharding(db, 0, 1, common.DefaultShardingAlgorithm),
+		settingsMgr:     settingsMgr,
+	}
+
+	clusterCache, err := clustersCache.getCluster(staleCluster)
+
+	require.NoError(t, err)
+	assert.Equal(t, latestCluster.Namespaces, engineField(t, clusterCache, "namespaces").Interface())
 }
 
 func TestHandleAddEvent_ClusterExcluded(t *testing.T) {
@@ -1303,10 +1352,12 @@ func TestGetCluster_AppliesClusterCacheConfig(t *testing.T) {
 	cluster := &appv1.Cluster{Server: "https://mycluster"}
 	db := &dbmocks.ArgoDB{}
 	db.EXPECT().GetApplicationControllerReplicas().Return(1).Maybe()
+	db.EXPECT().GetCluster(mock.Anything, cluster.Server).Return(cluster, nil)
 	clusterSharding := sharding.NewClusterSharding(db, 0, 1, common.DefaultShardingAlgorithm)
 	clusterSharding.Add(cluster)
 	_, settingsMgr := fixtures(t.Context(), map[string]string{})
 	c := &liveStateCache{
+		db:                 db,
 		clusters:           map[string]cache.ClusterCache{},
 		hosts:              map[string]*clusterHostsEntry{},
 		clusterSharding:    clusterSharding,
@@ -1902,9 +1953,12 @@ func TestGetCluster_TrustsTheCABundleOfTheCacheSettings(t *testing.T) {
 			t.Cleanup(server.Close)
 
 			_, settingsMgr := fixtures(t.Context(), nil)
+			cluster := &appv1.Cluster{Server: server.URL, DefaultCABundle: tt.clusterBundle}
 			db := &dbmocks.ArgoDB{}
 			db.EXPECT().GetApplicationControllerReplicas().Return(1).Maybe()
+			db.EXPECT().GetCluster(mock.Anything, server.URL).Return(cluster, nil)
 			clustersCache := liveStateCache{
+				db:              db,
 				clusters:        map[string]cache.ClusterCache{},
 				hosts:           map[string]*clusterHostsEntry{},
 				clusterSharding: sharding.NewClusterSharding(db, 0, 1, common.DefaultShardingAlgorithm),
@@ -1912,7 +1966,7 @@ func TestGetCluster_TrustsTheCABundleOfTheCacheSettings(t *testing.T) {
 				cacheSettings:   cacheSettings{clusterCABundle: tt.currentBundle},
 			}
 
-			clusterCache, err := clustersCache.getCluster(&appv1.Cluster{Server: server.URL, DefaultCABundle: tt.clusterBundle})
+			clusterCache, err := clustersCache.getCluster(cluster)
 			require.NoError(t, err)
 			_ = clusterCache.EnsureSynced()
 
