@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/argoproj/argo-cd/v3/common"
 
@@ -257,6 +258,66 @@ func TestWatchClusters_DefaultCABundle(t *testing.T) {
 			assert.Equal(t, "minikube-renamed", new.Name)
 			assert.Equal(t, caBundle, old.DefaultCABundle)
 			assert.Equal(t, caBundle, new.DefaultCABundle, "modified clusters must carry the default bundle so the controller rebuilds a REST config that still trusts it")
+		},
+	})
+	assert.True(t, completed, "Failed due to timeout")
+}
+
+func TestWatchClusters_DeleteEventCarriesClusterID(t *testing.T) {
+	// !race: see TestWatchClusters_CreateRemoveCluster
+	emptyArgoCDConfigMap := &corev1.ConfigMap{
+		Name:      common.ArgoCDConfigMapName,
+		Namespace: fakeNamespace,
+		Labels: map[string]string{
+			"app.kubernetes.io/part-of": "argocd",
+		},
+		Data: map[string]string{},
+	}
+	argoCDSecret := &corev1.Secret{
+		Name:      common.ArgoCDSecretName,
+		Namespace: fakeNamespace,
+		Labels: map[string]string{
+			"app.kubernetes.io/part-of": "argocd",
+		},
+		Data: map[string][]byte{
+			"admin.password":   nil,
+			"server.secretkey": nil,
+		},
+	}
+	clusterSecret := &corev1.Secret{
+		Name:      "my-cluster",
+		Namespace: fakeNamespace,
+		UID:       "my-cluster-uid",
+		Labels: map[string]string{
+			common.LabelKeySecretType: common.LabelValueSecretTypeCluster,
+		},
+		Data: map[string][]byte{
+			"server": []byte("https://my-cluster/"),
+			"name":   []byte("my-cluster"),
+			"config": []byte("{}"),
+		},
+	}
+	kubeclientset := fake.NewClientset(emptyArgoCDConfigMap, argoCDSecret)
+	settingsManager := settings.NewSettingsManager(t.Context(), kubeclientset, fakeNamespace)
+	watchClientSet := newWatchNotifyingClientSet(kubeclientset)
+	db := NewDB(fakeNamespace, settingsManager, watchClientSet)
+	completed := runWatchTest(t, watchClientSet, db, []func(old *v1alpha1.Cluster, new *v1alpha1.Cluster){
+		func(_ *v1alpha1.Cluster, new *v1alpha1.Cluster) {
+			assert.Equal(t, v1alpha1.KubernetesInternalAPIServerAddr, new.Server)
+
+			_, err := kubeclientset.CoreV1().Secrets(fakeNamespace).Create(t.Context(), clusterSecret, metav1.CreateOptions{})
+			assert.NoError(t, err)
+		},
+		func(old *v1alpha1.Cluster, new *v1alpha1.Cluster) {
+			assert.Nil(t, old)
+			assert.Equal(t, "my-cluster-uid", new.ID)
+
+			assert.NoError(t, kubeclientset.CoreV1().Secrets(fakeNamespace).Delete(t.Context(), clusterSecret.Name, metav1.DeleteOptions{}))
+		},
+		func(old *v1alpha1.Cluster, new *v1alpha1.Cluster) {
+			assert.Nil(t, new)
+			assert.Equal(t, "https://my-cluster/", old.Server)
+			assert.Equal(t, "my-cluster-uid", old.ID)
 		},
 	})
 	assert.True(t, completed, "Failed due to timeout")

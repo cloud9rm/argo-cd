@@ -353,8 +353,8 @@ func runWatchTest(t *testing.T, clientset *watchNotifyingClientSet, db ArgoDB, a
 			doNext(nil, cluster)
 		}, func(oldCluster *v1alpha1.Cluster, newCluster *v1alpha1.Cluster) {
 			doNext(oldCluster, newCluster)
-		}, func(clusterServer string) {
-			doNext(&v1alpha1.Cluster{Server: clusterServer}, nil)
+		}, func(clusterServer string, clusterID string) {
+			doNext(&v1alpha1.Cluster{Server: clusterServer, ID: clusterID}, nil)
 		}))
 	}()
 

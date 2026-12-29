@@ -2779,7 +2779,7 @@ func (_c *ArgoDB_UpdateWriteRepositoryCredentials_Call) RunAndReturn(run func(ct
 }
 
 // WatchClusters provides a mock function for the type ArgoDB
-func (_mock *ArgoDB) WatchClusters(ctx context.Context, handleAddEvent func(cluster *v1alpha1.Cluster), handleModEvent func(oldCluster *v1alpha1.Cluster, newCluster *v1alpha1.Cluster), handleDeleteEvent func(clusterServer string)) error {
+func (_mock *ArgoDB) WatchClusters(ctx context.Context, handleAddEvent func(cluster *v1alpha1.Cluster), handleModEvent func(oldCluster *v1alpha1.Cluster, newCluster *v1alpha1.Cluster), handleDeleteEvent func(clusterServer string, clusterID string)) error {
 	ret := _mock.Called(ctx, handleAddEvent, handleModEvent, handleDeleteEvent)
 
 	if len(ret) == 0 {
@@ -2787,7 +2787,7 @@ func (_mock *ArgoDB) WatchClusters(ctx context.Context, handleAddEvent func(clus
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, func(cluster *v1alpha1.Cluster), func(oldCluster *v1alpha1.Cluster, newCluster *v1alpha1.Cluster), func(clusterServer string)) error); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, func(cluster *v1alpha1.Cluster), func(oldCluster *v1alpha1.Cluster, newCluster *v1alpha1.Cluster), func(clusterServer string, clusterID string)) error); ok {
 		r0 = returnFunc(ctx, handleAddEvent, handleModEvent, handleDeleteEvent)
 	} else {
 		r0 = ret.Error(0)
@@ -2804,12 +2804,12 @@ type ArgoDB_WatchClusters_Call struct {
 //   - ctx context.Context
 //   - handleAddEvent func(cluster *v1alpha1.Cluster)
 //   - handleModEvent func(oldCluster *v1alpha1.Cluster, newCluster *v1alpha1.Cluster)
-//   - handleDeleteEvent func(clusterServer string)
+//   - handleDeleteEvent func(clusterServer string, clusterID string)
 func (_e *ArgoDB_Expecter) WatchClusters(ctx any, handleAddEvent any, handleModEvent any, handleDeleteEvent any) *ArgoDB_WatchClusters_Call {
 	return &ArgoDB_WatchClusters_Call{Call: _e.mock.On("WatchClusters", ctx, handleAddEvent, handleModEvent, handleDeleteEvent)}
 }
 
-func (_c *ArgoDB_WatchClusters_Call) Run(run func(ctx context.Context, handleAddEvent func(cluster *v1alpha1.Cluster), handleModEvent func(oldCluster *v1alpha1.Cluster, newCluster *v1alpha1.Cluster), handleDeleteEvent func(clusterServer string))) *ArgoDB_WatchClusters_Call {
+func (_c *ArgoDB_WatchClusters_Call) Run(run func(ctx context.Context, handleAddEvent func(cluster *v1alpha1.Cluster), handleModEvent func(oldCluster *v1alpha1.Cluster, newCluster *v1alpha1.Cluster), handleDeleteEvent func(clusterServer string, clusterID string))) *ArgoDB_WatchClusters_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -2823,9 +2823,9 @@ func (_c *ArgoDB_WatchClusters_Call) Run(run func(ctx context.Context, handleAdd
 		if args[2] != nil {
 			arg2 = args[2].(func(oldCluster *v1alpha1.Cluster, newCluster *v1alpha1.Cluster))
 		}
-		var arg3 func(clusterServer string)
+		var arg3 func(clusterServer string, clusterID string)
 		if args[3] != nil {
-			arg3 = args[3].(func(clusterServer string))
+			arg3 = args[3].(func(clusterServer string, clusterID string))
 		}
 		run(
 			arg0,
@@ -2842,7 +2842,7 @@ func (_c *ArgoDB_WatchClusters_Call) Return(err error) *ArgoDB_WatchClusters_Cal
 	return _c
 }
 
-func (_c *ArgoDB_WatchClusters_Call) RunAndReturn(run func(ctx context.Context, handleAddEvent func(cluster *v1alpha1.Cluster), handleModEvent func(oldCluster *v1alpha1.Cluster, newCluster *v1alpha1.Cluster), handleDeleteEvent func(clusterServer string)) error) *ArgoDB_WatchClusters_Call {
+func (_c *ArgoDB_WatchClusters_Call) RunAndReturn(run func(ctx context.Context, handleAddEvent func(cluster *v1alpha1.Cluster), handleModEvent func(oldCluster *v1alpha1.Cluster, newCluster *v1alpha1.Cluster), handleDeleteEvent func(clusterServer string, clusterID string)) error) *ArgoDB_WatchClusters_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -176,7 +176,7 @@ type ClusterEvent struct {
 func (db *db) WatchClusters(ctx context.Context,
 	handleAddEvent func(cluster *appv1.Cluster),
 	handleModEvent func(oldCluster *appv1.Cluster, newCluster *appv1.Cluster),
-	handleDeleteEvent func(clusterServer string),
+	handleDeleteEvent func(clusterServer string, clusterID string),
 ) error {
 	inClusterEnabled, err := db.settingsMgr.IsInClusterEnabled()
 	if err != nil {
@@ -238,7 +238,8 @@ func (db *db) WatchClusters(ctx context.Context,
 				handleModEvent(localCls, newLocalCls)
 				localCls = newLocalCls
 			} else {
-				handleDeleteEvent(string(secret.Data["server"]))
+				// The cluster ID is the secret UID (see SecretToCluster), available even if the secret cannot be converted.
+				handleDeleteEvent(string(secret.Data["server"]), string(secret.UID))
 			}
 		},
 	)

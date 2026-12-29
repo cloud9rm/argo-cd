@@ -264,7 +264,7 @@ func TestGetClusterHosts(t *testing.T) {
 		l := healthy()
 		c, _ := setup(t, l)
 		// handleDeleteEvent runs after this call got the cluster cache.
-		l.onLiveRead = func() { c.handleDeleteEvent(cluster.Server) }
+		l.onLiveRead = func() { c.handleDeleteEvent(cluster.Server, cluster.ID) }
 		_, index, err := c.GetClusterHosts(cluster, appPods)
 		require.NoError(t, err)
 		assert.Nil(t, index)
@@ -431,7 +431,7 @@ func TestGetClusterHosts(t *testing.T) {
 		assert.Nil(t, c.hosts[cluster.Server].current.Load())
 
 		build(t, c)
-		c.handleDeleteEvent(cluster.Server)
+		c.handleDeleteEvent(cluster.Server, cluster.ID)
 		assert.NotContains(t, c.hosts, cluster.Server)
 	})
 }

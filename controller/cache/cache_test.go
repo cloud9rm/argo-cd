@@ -313,7 +313,7 @@ func TestGetCluster_DoesNotRecreateCacheOfDeletedCluster(t *testing.T) {
 	oldCluster, _ := testClusters("https://mycluster")
 	c := newClusterEventTestCache(t, 1)
 	c.handleAddEvent(oldCluster)
-	c.handleDeleteEvent(oldCluster.Server)
+	c.handleDeleteEvent(oldCluster.Server, oldCluster.ID)
 
 	_, err := c.getCluster(oldCluster)
 
@@ -328,7 +328,7 @@ func TestGetCluster_UsesClusterRegisteredAgainWithSameURL(t *testing.T) {
 	oldCluster, newCluster := testClusters("https://mycluster")
 	c := newClusterEventTestCache(t, 1)
 	c.handleAddEvent(oldCluster)
-	c.handleDeleteEvent(oldCluster.Server)
+	c.handleDeleteEvent(oldCluster.Server, oldCluster.ID)
 	c.handleAddEvent(newCluster)
 
 	_, err := c.getCluster(oldCluster)
@@ -441,7 +441,7 @@ func TestGetCluster_DeletingOneOfDuplicateServerSecretsKeepsTheOther(t *testing.
 	c := newClusterEventTestCache(t, 1)
 	c.handleAddEvent(first)
 	c.handleAddEvent(second)
-	c.handleDeleteEvent(first.Server)
+	c.handleDeleteEvent(first.Server, first.ID)
 
 	_, err := c.getCluster(second)
 
@@ -449,20 +449,20 @@ func TestGetCluster_DeletingOneOfDuplicateServerSecretsKeepsTheOther(t *testing.
 	assertClusterCacheBuiltFrom(t, c, second)
 }
 
-// The in-cluster cluster can be enabled again without an event, so deleting its secret must not block it.
-func TestGetCluster_InClusterIsNotRecordedAsDeleted(t *testing.T) {
+// The in-cluster cluster without a secret has no ID: deleting an in-cluster secret, e.g. while in-cluster is disabled,
+// must not refuse it if in-cluster is enabled later.
+func TestGetCluster_DeletedInClusterSecretDoesNotRefuseLocalCluster(t *testing.T) {
 	t.Parallel()
-	cluster := &appv1.Cluster{Server: appv1.KubernetesInternalAPIServerAddr, Name: appv1.KubernetesInClusterName}
+	secretCluster := &appv1.Cluster{ID: "in-cluster-secret-uid", Server: appv1.KubernetesInternalAPIServerAddr, Name: appv1.KubernetesInClusterName}
+	localCluster := &appv1.Cluster{Server: appv1.KubernetesInternalAPIServerAddr, Name: appv1.KubernetesInClusterName}
 	c := newClusterEventTestCache(t, 1)
-	c.handleDeleteEvent(cluster.Server)
+	c.handleDeleteEvent(secretCluster.Server, secretCluster.ID)
 
-	// Building the in-cluster REST config needs the pod environment, so only check the cluster is not refused.
-	_, err := c.getCluster(cluster)
+	c.lock.Lock()
+	refused := c.deletedClusterIDs[localCluster.ID]
+	c.lock.Unlock()
 
-	if err != nil {
-		assert.NotContains(t, err.Error(), "has been deleted")
-	}
-	assert.NotContains(t, c.liveClusters, cluster.Server)
+	assert.False(t, refused)
 }
 
 // Delete events carry the server of the secret as stored, while clusters are keyed without a trailing slash.
@@ -471,12 +471,93 @@ func TestGetCluster_DoesNotRecreateCacheOfClusterDeletedWithTrailingSlash(t *tes
 	oldCluster, _ := testClusters("https://mycluster")
 	c := newClusterEventTestCache(t, 1)
 	c.handleAddEvent(oldCluster)
-	c.handleDeleteEvent(oldCluster.Server + "/")
+	c.handleDeleteEvent(oldCluster.Server+"/", oldCluster.ID)
 
 	_, err := c.getCluster(oldCluster)
 
 	require.Error(t, err)
 	assert.Empty(t, c.clusters)
+}
+
+// A cluster registered with the server URL of an existing one before the latter is deleted (e.g. an orphaned secret
+// removed after the new cluster was registered): a refresh still holding the deleted cluster must use the new one.
+func TestGetCluster_UsesRemainingClusterWhenCallerClusterWasDeleted(t *testing.T) {
+	t.Parallel()
+	oldCluster, newCluster := testClusters("https://mycluster")
+	c := newClusterEventTestCache(t, 1)
+	c.handleAddEvent(oldCluster)
+	c.handleAddEvent(newCluster)
+	c.handleDeleteEvent(oldCluster.Server, oldCluster.ID)
+
+	_, err := c.getCluster(oldCluster)
+
+	require.NoError(t, err)
+	assertClusterCacheBuiltFrom(t, c, newCluster)
+}
+
+// A delete of a secret the cache never received (e.g. one that cannot be converted to a cluster) must not affect
+// another cluster with the same server URL.
+func TestGetCluster_DeleteOfUnknownSecretKeepsCluster(t *testing.T) {
+	t.Parallel()
+	cluster, _ := testClusters("https://mycluster")
+	c := newClusterEventTestCache(t, 1)
+	c.handleAddEvent(cluster)
+	c.handleDeleteEvent(cluster.Server, "unknown-uid")
+
+	_, err := c.getCluster(cluster)
+
+	require.NoError(t, err)
+	assertClusterCacheBuiltFrom(t, c, cluster)
+}
+
+// Adds and deletes of other clusters with the same server URL must not refuse a cluster that still exists.
+func TestGetCluster_DeletesOfOtherClustersWithSameURLKeepCluster(t *testing.T) {
+	t.Parallel()
+	first, second := testClusters("https://mycluster")
+	third := second.DeepCopy()
+	third.ID, third.Name = "third-uid", "third"
+	c := newClusterEventTestCache(t, 1)
+	c.handleAddEvent(first)
+	c.handleAddEvent(second)
+	c.handleDeleteEvent(second.Server, second.ID)
+	c.handleAddEvent(third)
+	c.handleDeleteEvent(third.Server, third.ID)
+
+	_, err := c.getCluster(first)
+
+	require.NoError(t, err)
+	assertClusterCacheBuiltFrom(t, c, first)
+}
+
+// A refresh can resolve a newly registered cluster before its add event reaches the cache: it is used as passed.
+func TestGetCluster_UsesCallerClusterNotSeenYet(t *testing.T) {
+	t.Parallel()
+	oldCluster, newCluster := testClusters("https://mycluster")
+	c := newClusterEventTestCache(t, 1)
+	c.handleAddEvent(oldCluster)
+
+	_, err := c.getCluster(newCluster)
+
+	require.NoError(t, err)
+	assertClusterCacheBuiltFrom(t, c, newCluster)
+}
+
+// The periodic resync of another cluster with the same server URL must not change which cluster an entry follows.
+func TestHandleModEvent_KeepsSourceOfEntryForOtherLiveCluster(t *testing.T) {
+	t.Parallel()
+	first, second := testClusters("https://mycluster")
+	clusterCache := &mocks.ClusterCache{}
+	clusterCache.EXPECT().Invalidate(mock.Anything).Panic("should not invalidate").Maybe()
+	clusterCache.EXPECT().Invalidate(mock.Anything, mock.Anything).Panic("should not invalidate").Maybe()
+	c := newClusterEventTestCache(t, 1)
+	c.handleAddEvent(first)
+	c.handleAddEvent(second)
+	c.clusters[first.Server] = clusterCache
+	c.clusterSources = map[string]*appv1.Cluster{first.Server: first.DeepCopy()}
+
+	c.handleModEvent(second, second)
+
+	assert.Equal(t, first.ID, c.clusterSources[first.Server].ID)
 }
 
 func TestHandleAddEvent_ClusterExcluded(t *testing.T) {
@@ -570,7 +651,7 @@ func TestHandleDeleteEvent_CacheDeadlock(t *testing.T) {
 			}
 		}()
 		// Run in background
-		go clustersCache.handleDeleteEvent(testCluster.Server)
+		go clustersCache.handleDeleteEvent(testCluster.Server, testCluster.ID)
 		// Allow execution to continue on clusters cache call to trigger lock
 		ensureSyncedCompleted.Lock()
 		invalidateCompleted.Lock()
