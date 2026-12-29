@@ -260,13 +260,12 @@ func TestHandleModEvent_NoChanges(_ *testing.T) {
 	})
 }
 
-// newStaleClusterTestCache returns a cache whose sharding knows the given cluster, as after its add event.
-func newStaleClusterTestCache(t *testing.T, cluster *appv1.Cluster) *liveStateCache {
+func newAddEventTestCache(t *testing.T) *liveStateCache {
 	t.Helper()
 	db := &dbmocks.ArgoDB{}
 	db.EXPECT().GetApplicationControllerReplicas().Return(1).Maybe()
 	_, settingsMgr := fixtures(t.Context(), map[string]string{})
-	c := &liveStateCache{
+	return &liveStateCache{
 		db:              db,
 		clusters:        map[string]cache.ClusterCache{},
 		hosts:           map[string]*clusterHostsEntry{},
@@ -274,52 +273,67 @@ func newStaleClusterTestCache(t *testing.T, cluster *appv1.Cluster) *liveStateCa
 		settingsMgr:     settingsMgr,
 		metricsServer:   &metrics.MetricsServer{},
 	}
-	c.handleAddEvent(cluster)
-	return c
 }
 
-// An app refresh can hold a cluster object resolved before the cluster was deleted. Creating the cache
-// from it after the delete event would resurrect the deleted cluster with its old credentials.
-func TestGetCluster_DoesNotRecreateCacheOfDeletedCluster(t *testing.T) {
-	t.Parallel()
-	staleCluster := &appv1.Cluster{Server: "https://mycluster", Config: appv1.ClusterConfig{Username: "old"}}
-	clustersCache := newStaleClusterTestCache(t, staleCluster)
-	clustersCache.handleDeleteEvent(staleCluster.Server)
-
-	_, err := clustersCache.getCluster(staleCluster)
-
-	require.Error(t, err)
-	assert.Empty(t, clustersCache.clusters, "a deleted cluster must not get a cache entry")
+func assertClusterCacheBuiltFrom(t *testing.T, c *liveStateCache, cluster *appv1.Cluster) {
+	t.Helper()
+	c.lock.RLock()
+	clusterCache := c.clusters[cluster.Server]
+	c.lock.RUnlock()
+	require.NotNil(t, clusterCache)
+	assert.Equal(t, cluster.Config.BearerToken, engineField(t, clusterCache, "config").Interface().(*rest.Config).BearerToken)
+	assert.Equal(t, cluster.Namespaces, engineField(t, clusterCache, "namespaces").Interface())
 }
 
-// A cache created after a modification event must use the modified cluster, not a stale object.
-func TestGetCluster_CreatesCacheFromModifiedCluster(t *testing.T) {
+// An app refresh that resolved its destination before the cluster was deleted re-creates the cache entry of the
+// deleted cluster. When a cluster is registered again with the same server URL, its add event must replace the
+// configuration of that entry instead of keeping the deleted cluster's credentials.
+func TestHandleAddEvent_ReplacesEntryRecreatedAfterDeletion(t *testing.T) {
 	t.Parallel()
-	staleCluster := &appv1.Cluster{Server: "https://mycluster", Namespaces: []string{"stale"}}
-	modifiedCluster := &appv1.Cluster{Server: "https://mycluster", Namespaces: []string{"modified"}}
-	clustersCache := newStaleClusterTestCache(t, staleCluster)
-	clustersCache.handleModEvent(staleCluster, modifiedCluster)
-
-	clusterCache, err := clustersCache.getCluster(staleCluster)
-
-	require.NoError(t, err)
-	assert.Equal(t, modifiedCluster.Namespaces, engineField(t, clusterCache, "namespaces").Interface())
-}
-
-// A cluster deleted and registered again with the same server URL (e.g. a re-used API server address)
-// must get a cache built from the new registration, even when a stale object of the old one is used.
-func TestGetCluster_CreatesCacheFromClusterReRegisteredWithSameURL(t *testing.T) {
-	t.Parallel()
-	oldCluster := &appv1.Cluster{Name: "old", Server: "https://mycluster", Namespaces: []string{"old"}}
-	newCluster := &appv1.Cluster{Name: "new", Server: "https://mycluster", Namespaces: []string{"new"}}
-	clustersCache := newStaleClusterTestCache(t, oldCluster)
+	oldCluster := &appv1.Cluster{Name: "old", Server: "https://mycluster", Config: appv1.ClusterConfig{BearerToken: "old"}, Namespaces: []string{"old"}}
+	newCluster := &appv1.Cluster{Name: "new", Server: "https://mycluster", Config: appv1.ClusterConfig{BearerToken: "new"}, Namespaces: []string{"new"}}
+	clustersCache := newAddEventTestCache(t)
+	clustersCache.handleAddEvent(oldCluster)
 	clustersCache.handleDeleteEvent(oldCluster.Server)
+	_, err := clustersCache.getCluster(oldCluster) // stale refresh
+	require.NoError(t, err)
+
 	clustersCache.handleAddEvent(newCluster)
 
-	clusterCache, err := clustersCache.getCluster(oldCluster)
+	assertClusterCacheBuiltFrom(t, clustersCache, newCluster)
+}
 
+// The controller seeds sharding from a cluster list before the cluster watch starts, so a cluster deleted in between
+// gets no delete event and a refresh can create its cache entry. A later add with the same server URL must replace it.
+func TestHandleAddEvent_ReplacesEntryOfClusterDeletedBeforeWatchStarted(t *testing.T) {
+	t.Parallel()
+	oldCluster := &appv1.Cluster{Name: "old", Server: "https://mycluster", Config: appv1.ClusterConfig{BearerToken: "old"}, Namespaces: []string{"old"}}
+	newCluster := &appv1.Cluster{Name: "new", Server: "https://mycluster", Config: appv1.ClusterConfig{BearerToken: "new"}, Namespaces: []string{"new"}}
+	clustersCache := newAddEventTestCache(t)
+	clustersCache.clusterSharding.Init(&appv1.ClusterList{Items: []appv1.Cluster{*oldCluster}}, &appv1.ApplicationList{})
+	_, err := clustersCache.getCluster(oldCluster)
 	require.NoError(t, err)
-	assert.Equal(t, newCluster.Namespaces, engineField(t, clusterCache, "namespaces").Interface())
+
+	clustersCache.handleAddEvent(newCluster)
+
+	assertClusterCacheBuiltFrom(t, clustersCache, newCluster)
+}
+
+// An add event for a cluster whose cache entry was built with the same configuration must not invalidate the entry,
+// e.g. when the controller starts and creates caches before the initial add events arrive.
+func TestHandleAddEvent_KeepsEntryWithSameConfig(t *testing.T) {
+	t.Parallel()
+	cluster := &appv1.Cluster{Server: "https://mycluster", Config: appv1.ClusterConfig{BearerToken: "token"}}
+	clusterCache := &mocks.ClusterCache{}
+	clusterCache.EXPECT().Invalidate(mock.Anything).Panic("should not invalidate").Maybe()
+	clusterCache.EXPECT().EnsureSynced().Panic("should not re-sync").Maybe()
+	clustersCache := newAddEventTestCache(t)
+	clustersCache.clusters[cluster.Server] = clusterCache
+	clustersCache.clusterSources = map[string]*appv1.Cluster{cluster.Server: cluster.DeepCopy()}
+
+	clustersCache.handleAddEvent(cluster)
+
+	assert.Same(t, clusterCache, clustersCache.clusters[cluster.Server])
 }
 
 func TestHandleAddEvent_ClusterExcluded(t *testing.T) {
@@ -1964,20 +1978,17 @@ func TestGetCluster_TrustsTheCABundleOfTheCacheSettings(t *testing.T) {
 			t.Cleanup(server.Close)
 
 			_, settingsMgr := fixtures(t.Context(), nil)
-			cluster := &appv1.Cluster{Server: server.URL, DefaultCABundle: tt.clusterBundle}
 			db := &dbmocks.ArgoDB{}
 			db.EXPECT().GetApplicationControllerReplicas().Return(1).Maybe()
-			clusterSharding := sharding.NewClusterSharding(db, 0, 1, common.DefaultShardingAlgorithm)
-			clusterSharding.Add(cluster)
 			clustersCache := liveStateCache{
 				clusters:        map[string]cache.ClusterCache{},
 				hosts:           map[string]*clusterHostsEntry{},
-				clusterSharding: clusterSharding,
+				clusterSharding: sharding.NewClusterSharding(db, 0, 1, common.DefaultShardingAlgorithm),
 				settingsMgr:     settingsMgr,
 				cacheSettings:   cacheSettings{clusterCABundle: tt.currentBundle},
 			}
 
-			clusterCache, err := clustersCache.getCluster(cluster)
+			clusterCache, err := clustersCache.getCluster(&appv1.Cluster{Server: server.URL, DefaultCABundle: tt.clusterBundle})
 			require.NoError(t, err)
 			_ = clusterCache.EnsureSynced()
 

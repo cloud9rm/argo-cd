@@ -731,28 +731,3 @@ func TestHasShardingUpdates(t *testing.T) {
 		})
 	}
 }
-
-func TestClusterSharding_GetCluster(t *testing.T) {
-	db := &dbmocks.ArgoDB{}
-	db.EXPECT().GetApplicationControllerReplicas().Return(1).Maybe()
-	sharding := NewClusterSharding(db, 0, 1, common.DefaultShardingAlgorithm)
-	oldCluster := &v1alpha1.Cluster{Name: "old", Server: "https://mycluster"}
-	newCluster := &v1alpha1.Cluster{Name: "new", Server: "https://mycluster"}
-
-	_, known := sharding.GetCluster(oldCluster.Server)
-	assert.False(t, known)
-
-	sharding.Add(oldCluster)
-	got, known := sharding.GetCluster(oldCluster.Server)
-	assert.True(t, known)
-	assert.Equal(t, oldCluster, got)
-
-	sharding.Update(oldCluster, newCluster)
-	got, known = sharding.GetCluster(oldCluster.Server)
-	assert.True(t, known)
-	assert.Equal(t, newCluster, got)
-
-	sharding.Delete(oldCluster.Server)
-	_, known = sharding.GetCluster(oldCluster.Server)
-	assert.False(t, known)
-}
