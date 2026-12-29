@@ -450,19 +450,51 @@ func TestGetCluster_DeletingOneOfDuplicateServerSecretsKeepsTheOther(t *testing.
 }
 
 // The in-cluster cluster without a secret has no ID: deleting an in-cluster secret, e.g. while in-cluster is disabled,
-// must not refuse it if in-cluster is enabled later.
+// must not refuse it if in-cluster is enabled later. (A server other than the in-cluster address is used so that
+// the test does not need an in-cluster REST config.)
 func TestGetCluster_DeletedInClusterSecretDoesNotRefuseLocalCluster(t *testing.T) {
 	t.Parallel()
-	secretCluster := &appv1.Cluster{ID: "in-cluster-secret-uid", Server: appv1.KubernetesInternalAPIServerAddr, Name: appv1.KubernetesInClusterName}
-	localCluster := &appv1.Cluster{Server: appv1.KubernetesInternalAPIServerAddr, Name: appv1.KubernetesInClusterName}
+	secretCluster := &appv1.Cluster{ID: "in-cluster-secret-uid", Server: "https://in-cluster", Config: appv1.ClusterConfig{BearerToken: "secret"}}
+	localCluster := &appv1.Cluster{Server: "https://in-cluster", Config: appv1.ClusterConfig{BearerToken: "local"}}
 	c := newClusterEventTestCache(t, 1)
 	c.handleDeleteEvent(secretCluster.Server, secretCluster.ID)
 
-	c.lock.Lock()
-	refused := c.deletedClusterIDs[localCluster.ID]
-	c.lock.Unlock()
+	_, err := c.getCluster(localCluster)
 
-	assert.False(t, refused)
+	require.NoError(t, err)
+	assertClusterCacheBuiltFrom(t, c, localCluster)
+}
+
+// With in-cluster enabled, adding and deleting the in-cluster secret are delivered as modifications between the
+// local cluster (without ID) and the secret: a refresh still holding the deleted secret must use the local cluster.
+func TestGetCluster_UsesLocalClusterAfterInClusterSecretDeletion(t *testing.T) {
+	t.Parallel()
+	secretCluster := &appv1.Cluster{ID: "in-cluster-secret-uid", Server: "https://in-cluster", Config: appv1.ClusterConfig{BearerToken: "secret"}}
+	localCluster := &appv1.Cluster{Server: "https://in-cluster", Config: appv1.ClusterConfig{BearerToken: "local"}}
+	c := newClusterEventTestCache(t, 1)
+	c.handleAddEvent(localCluster)
+	c.handleModEvent(localCluster, secretCluster)
+	c.handleModEvent(secretCluster, localCluster)
+
+	_, err := c.getCluster(secretCluster)
+
+	require.NoError(t, err)
+	assertClusterCacheBuiltFrom(t, c, localCluster)
+}
+
+// A secret deleted and re-created with the same name (e.g. a name derived from the server URL) while the watch was
+// interrupted is delivered as a modification to another ID: a refresh holding the previous cluster must use the new one.
+func TestGetCluster_UsesClusterReplacedByModificationWithAnotherID(t *testing.T) {
+	t.Parallel()
+	oldCluster, newCluster := testClusters("https://mycluster")
+	c := newClusterEventTestCache(t, 1)
+	c.handleAddEvent(oldCluster)
+	c.handleModEvent(oldCluster, newCluster)
+
+	_, err := c.getCluster(oldCluster)
+
+	require.NoError(t, err)
+	assertClusterCacheBuiltFrom(t, c, newCluster)
 }
 
 // Delete events carry the server of the secret as stored, while clusters are keyed without a trailing slash.

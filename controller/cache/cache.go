@@ -892,7 +892,17 @@ func (c *liveStateCache) recordClusterUpsert(oldCluster *appv1.Cluster, cluster 
 		c.liveClusters = map[string]map[string]*appv1.Cluster{}
 	}
 	if oldCluster != nil {
-		delete(c.liveClusters[oldCluster.Server], oldCluster.ID)
+		if old, ok := c.liveClusters[oldCluster.Server]; ok {
+			delete(old, oldCluster.ID)
+			if len(old) == 0 {
+				delete(c.liveClusters, oldCluster.Server)
+			}
+		}
+		if oldCluster.ID != "" && oldCluster.ID != cluster.ID {
+			// A modification can replace a cluster with another one, e.g. the in-cluster secret being deleted,
+			// or a secret re-created with the same name while the watch was interrupted.
+			c.markClusterDeleted(oldCluster.ID)
+		}
 	}
 	live, ok := c.liveClusters[cluster.Server]
 	if !ok {
@@ -911,9 +921,13 @@ func (c *liveStateCache) recordClusterDeletion(server string, id string) {
 			delete(c.liveClusters, server)
 		}
 	}
-	if id == "" {
-		return
+	if id != "" {
+		c.markClusterDeleted(id)
 	}
+}
+
+// markClusterDeleted records the ID of a deleted cluster. Callers must hold the lock.
+func (c *liveStateCache) markClusterDeleted(id string) {
 	if c.deletedClusterIDs == nil {
 		c.deletedClusterIDs = map[string]bool{}
 	}
